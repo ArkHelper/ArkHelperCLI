@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import multiprocessing
 import os
 import pathlib
@@ -14,8 +14,136 @@ import var
 from Libs.MAA.asst.asst import Asst
 from Libs.MAA.asst.utils import InstanceOptionType, Message, StaticOptionType
 from Libs.utils import *
+from Libs.task_planner import *
 
 T = TypeVar('T', str, list[str])
+
+
+class StagePlan:
+    @dataclass
+    class StagePlanEntry():
+        stage: str
+        medicine: int = field(kw_only=True, default=0)
+
+        @property
+        def enable(self):
+            return False
+
+        @property
+        def max_sanity(self):
+            return 99999999
+
+        @property
+        def max_time(self):
+            return 99999999
+        
+        def gameok(self, server):
+            if self.stage.rsplit('-', 1)[0] in arknights_stage_opening_time:
+                opening_time = arknights_stage_opening_time[self.stage.rsplit('-', 1)[0]]
+
+                return in_game_time(datetime.now(), server).weekday() in opening_time
+            else:
+                return True
+
+        def get_str_dict(self):
+            return {
+                a: self.__getattribute__(a) for a in self.__dataclass_fields__
+            }
+
+        def str(self):
+            pastrs = []
+            for k, v in self.get_str_dict().items():
+                if type(v) == str:
+                    v = f"'{v}'"
+                pastrs.append(f'{k} = {v}')
+            pastrs = ', '.join(pastrs)
+            return f'{self.__class__.__name__}({pastrs})'
+
+    @dataclass
+    class Time(StagePlanEntry):
+        t: int = 0
+
+        @property
+        def enable(self):
+            return self.t > 0
+
+        @property
+        def max_time(self):
+            return self.t
+
+    @dataclass
+    class Sanity(StagePlanEntry):
+        s: int = 0
+
+        @property
+        def enable(self):
+            return self.s > 0
+
+        @property
+        def max_sanity(self):
+            return self.s
+
+    @dataclass
+    class Probability(StagePlanEntry):
+        p: float = 0
+
+        @property
+        def enable(self):
+            return self.p > random.random()
+        
+    @dataclass
+    class Weight(StagePlanEntry):
+        stage: dict[str, int] = field(default_factory=dict)
+
+        def set_server(self, server):
+            self.stage = choice_stage(server, self.stage)
+
+        @property
+        def enable(self):
+            return self.stage != None
+
+    @dataclass
+    class Always(StagePlanEntry):
+        @property
+        def enable(self):
+            return True
+
+    def __init__(self, id_):
+        self.id = id_
+        self.checkers: list[StagePlan.StagePlanEntry] = []
+        self.load()
+
+    def load(self):
+        yml_: list = read_yaml(var.config_path / 'plan' / f'{self.id}.yaml')
+        for i in yml_:
+            r = eval(i, {}, {
+                c.__name__: c
+                for c in [StagePlan.Time,
+                          StagePlan.Sanity,
+                          StagePlan.Probability,
+                          StagePlan.Always,
+                          StagePlan.Weight]
+            })
+            if type(r) == str:
+                r = StagePlan.Always(r)
+            self.checkers.append(r)
+
+    def save(self):
+        res = []
+        for i in self.checkers:
+            res.append(i.str())
+        write_yaml(var.config_path / 'plan' / f'{self.id}.yaml', res)
+
+    def get_plan(self, server):
+        [_c.set_server(server) for _c in self.checkers if type(_c) == StagePlan.Weight]
+        return [
+            {
+                "stage": _c.stage,
+                "sanity": _c.max_sanity,
+                "times": _c.max_time,
+                "medicine": _c.medicine,
+            } for _c in self.checkers if _c.enable and _c.gameok(server)
+        ]
 
 
 class ADB:
@@ -146,8 +274,6 @@ class AsstProxy:
         self.device = device
         self.status = DictProxy(self._logger.getChild('maastatus'))
         self.status['current_maatask_status'] = (None, None, None)
-        self.status['current_sanity'] = 0
-        self.status['max_sanity'] = 0
 
         self.userdir: pathlib.Path = var.maa_usrdir_path / convert_str_to_legal_filename_windows(self._proxy_id)
         self.userdir.mkdir(exist_ok=True)
@@ -206,35 +332,69 @@ class AsstProxy:
         elif msg == Message.SubTaskExtraInfo:
             if details.get('class', '') == 'asst::SanityBeforeStageTaskPlugin':
                 detail = details.get('details', {})
+                if not self.status['start_sanity']:
+                    self.status['start_sanity'] = detail.get('current_sanity', 0)
                 self.status['current_sanity'] = detail.get('current_sanity', 0)
                 self.status['max_sanity'] = detail.get('max_sanity', 0)
+        elif msg == Message.SubTaskStart:
+            subtask = details.get('subtask')
+            if subtask:
+                if subtask == 'ProcessTask':
+                    taskName = str(details.get('details', {}).get('task'))
+                    execTimes = details.get('details', {}).get('exec_times')
+                    if taskName in ['StartButton2', 'AnnihilationConfirm']:
+                        self.status['start_times'] = execTimes
 
     def run_maatask(self, maatask, time_remain) -> 'MaataskRunResult':
-        type = maatask['task_name']
+        type_ = maatask['task_name']
         config = maatask['task_config'].copy()
-        self._logger.info(f'Start maatask {type}, time {time_remain} sec')
+        self._logger.info(f'Start maatask {type_}, time {time_remain} sec')
 
         i = 0
         max_try_time = 2
+        extra = {}
 
-        if type == 'Fight':
+        if type_ == 'Fight':
             stage = config['stage']
             standby_stage = config['standby_stage']
             config.pop('standby_stage')
             fight_ok = True
             fight_reason = ''
+            max_try_time = 999999
+            cliplan = config.get('cliplan', None)
+            self.status['start_times'] = None
+            self.status['start_sanity'] = None
+            self.status['current_sanity'] = None
+            self.status['max_sanity'] = None
+            def update_fight_plan(minus:int = 0):
+                extra = {
+                    'times': self.status['start_times'] - minus,
+                    'sanity': self.status['start_sanity'] - self.status['current_sanity'],
+                    'stage': config['stage']
+                }
+                if maatask['extras'].get('type') == 'plan':
+                    plan = StagePlan(maatask['extras']['planid'])
+                    editing_checker = [c for c in plan.checkers if c.stage == extra['stage']][0]
+                    if type(editing_checker) == StagePlan.Sanity:
+                        editing_checker.s -= extra['sanity']
+                    elif type(editing_checker) == StagePlan.Time:
+                        editing_checker.t -= extra['times']
+                    plan.save()
 
         for i in range(max_try_time):
-            self._logger.info(f'Maatask {type} {i+1}st/{max_try_time}max trying')
+            self._logger.info(f'Maatask {type_} {i+1}st/{max_try_time}max trying')
 
             try:
-                if type == 'Fight':
+                if type_ == 'Fight':
                     if i == 0:
                         config['stage'] = stage
                     else:
                         config['stage'] = standby_stage
 
-                self.add_maatask(type, config)
+                    if cliplan:
+                        config.update(cliplan[i])
+
+                self.add_maatask(type_, config)
                 if not self.asst.start():
                     raise Exception('Failed to start maa')
                 self._logger.debug('Asst start invoked')
@@ -244,7 +404,7 @@ class AsstProxy:
                     time.sleep(interval)
                     time_remain -= interval
                     if time_remain < 0:
-                        if not asst_stop_invoked and type != 'Fight':
+                        if not asst_stop_invoked and type_ != 'Fight':
                             self._logger.warning(f'Task time remains {time_remain}')
                             self.asst.stop()
                             self._logger.debug(f'Asst stop invoked')
@@ -252,26 +412,28 @@ class AsstProxy:
                 self._logger.debug(f'Asst running status ended')
                 self._logger.debug(f'current_maatask_status={self.status["current_maatask_status"]}')
                 if self.status["current_maatask_status"][0] == Message.TaskChainError:
-                    if type == "StartUp":
+                    if type_ == "StartUp":
                         self.device.adb.exec_adb_cmd(f'shell am force-stop {arknights_package_name[self.device.current_status["server"]]}')
+                    if type_ == "Fight":
+                        update_fight_plan(-1)
                     continue
                 elif self.status["current_maatask_status"][0] == Message.TaskChainStopped:
                     break
                 else:
-                    if type == 'Fight':
+                    if type_ == 'Fight':
                         fight_ok = True
                         current_sanity = self.status['current_sanity']
                         max_sanity = self.status['max_sanity']
-                        if current_sanity > max_sanity / 3:
+                        update_fight_plan()
+                        if current_sanity > max_sanity / 4:
                             fight_ok = False
-                            fight_reason = f'current_sanity({current_sanity}) > max_sanity({max_sanity})/3, may failed'
-                            if i == 0:
-                                continue
+                            fight_reason = f'current_sanity({current_sanity}) > max_sanity({max_sanity})/4, may failed'
+                            continue
                     break
             except Exception as e:
-                self._logger.info(f'Maatask {type} {i+1}st/{max_try_time}max trying failed: {e}')
+                self._logger.info(f'Maatask {type_} {i+1}st/{max_try_time}max trying failed: {e}')
 
-        self._logger.debug(f'Maatask {type} ended')
+        self._logger.debug(f'Maatask {type_} ended')
         status_message = self.status["current_maatask_status"][0]
         self._logger.debug(f'Status={status_message}, time_remain={time_remain}')
 
@@ -286,7 +448,7 @@ class AsstProxy:
 
             succeed = status_ok and time_ok
 
-            if type == 'Fight':
+            if type_ == 'Fight':
                 if not fight_ok:
                     reason.append(fight_reason)
                 succeed = succeed and fight_ok
@@ -297,10 +459,10 @@ class AsstProxy:
         reason_str = ','.join(reason)
 
         if succeed:
-            self._logger.info(f'Maatask {type} ended successfully beacuse of {reason_str}')
+            self._logger.info(f'Maatask {type_} ended successfully beacuse of {reason_str}')
         else:
-            self._logger.warning(f'Maatask {type} ended in failure beacuse of {reason_str}')
-        return MaataskRunResult(type, succeed, reason, i+1, time_remain)
+            self._logger.warning(f'Maatask {type_} ended in failure beacuse of {reason_str}')
+        return MaataskRunResult(type_, succeed, reason, i+1, time_remain, extra)
 
     def __str__(self) -> str:
         return f'asstproxy({self._proxy_id})'
@@ -315,10 +477,11 @@ class MaataskRunResult:
         succeed: str
         reason: str
         tried_times: int
+        extra: dict = field(default_factory=dict)
 
-    def __init__(self, type, succeed, reason, tried_times, time_remain) -> None:
+    def __init__(self, type, succeed, reason, tried_times, time_remain, extra) -> None:
         self.type = type
-        self.exec_result = MaataskRunResult.MaataskExecResult(succeed, reason, tried_times)
+        self.exec_result = MaataskRunResult.MaataskExecResult(succeed, reason, tried_times, extra)
         self.time_remain = time_remain
 
     def dict(self):
@@ -327,7 +490,8 @@ class MaataskRunResult:
             'exec_result': {
                 'succeed': self.exec_result.succeed,
                 'reason': self.exec_result.reason,
-                'tried_times': self.exec_result.tried_times
+                'tried_times': self.exec_result.tried_times,
+                'extra': self.exec_result.extra
             },
             'time_remain': self.time_remain
         }

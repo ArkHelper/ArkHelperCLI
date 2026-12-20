@@ -51,7 +51,7 @@ def get_report(result):
 
 
 def run():
-    update_nav()
+    #update_nav()
     if var.global_config.get('restart_adb', False):
         ADB().exec_adb_cmd(['kill-server', 'start-server'])
     # kill_all_emulators()
@@ -163,6 +163,7 @@ def get_full_task(config: dict):
     for maatask in template:
         final_task_config: dict = copy.deepcopy(maatask['task_config'])
         final_task_name = copy.deepcopy(maatask['task_name'])
+        extras = {}
 
         preference_task_config = overrides.get(final_task_name, {})
 
@@ -224,7 +225,8 @@ def get_full_task(config: dict):
             if final_task_config.get('enable', True):
                 final_maatasks.append({
                     'task_name': final_task_name,
-                    'task_config': final_task_config
+                    'task_config': final_task_config,
+                    'extras': extras
                 })
 
         update_and_match_case()
@@ -235,6 +237,16 @@ def get_full_task(config: dict):
             stage = final_task_config.get('stage')
             if stage and type(stage) == dict:
                 final_task_config['stage'] = choice_stage(server, stage)
+            if stage and type(stage) == str:
+                if stage.startswith('plan.'):
+                    planid = stage.replace('plan.', '', 1)
+                    plans = StagePlan(planid).get_plan(server)
+                    final_task_config['stage'] = ''
+                    final_task_config['medicine'] = 000
+                    final_task_config['standby_stage'] = 000
+                    final_task_config['cliplan'] = plans
+                    extras['type'] = 'plan'
+                    extras['planid'] = planid
         else:
             pass
         append()

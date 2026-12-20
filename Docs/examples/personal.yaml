@@ -23,6 +23,7 @@
 - client_type: YoStarEN
   override:
     Fight:
+      plan: plan.1234 # A CLI plan is available corresponding Config/Plan/1234.yaml. Using plan will ignore stage and medicine field.
       stage:
         # If it is a list that assigns weights to specified levels, CLI will automatically parse the weights and randomly assign levels according to them. The weights are real numbers (R).
         # Weight automatic balancing rules:
