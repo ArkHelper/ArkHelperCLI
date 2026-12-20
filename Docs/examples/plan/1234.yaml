@@ -1,0 +1,5 @@
+- Time(stage = '1-7', medicine = 0, t = 1)
+- Sanity(stage = 'EP-8', medicine = 0, s = 5000)
+- Sanity(stage = 'LS-6', medicine = 0, s = 60)
+- 'Weight(stage = {''LS-6'': 1, ''CE-5'': 1}, medicine = 0)'
+- Always(stage = '1-7', medicine = 0)
